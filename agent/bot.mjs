@@ -16,8 +16,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { tgConfig, tgCall, tgSend, tgSendFile, esc } from './lib/telegram.mjs';
-import { parseReport, alertThresholdFor } from './notify.mjs';
-import { spawnSync } from 'node:child_process';
+import { parseReport, alertThresholdFor, recommendation } from './notify.mjs';
+import { spawn, spawnSync } from 'node:child_process';
 import { submitApplication } from './submit.mjs';
 import {
   getFollowupData,
@@ -40,6 +40,131 @@ if (!cfg.token) { console.error('TELEGRAM_BOT_TOKEN missing in agent/.env'); pro
 function pair(chatId, from) {
   fs.writeFileSync(cfg.stateFile, JSON.stringify({ chat_id: chatId, paired_at: new Date().toISOString(), username: from?.username || null }, null, 2));
   cfg = tgConfig(ROOT);
+}
+
+// Non-blocking child process runner so long agy jobs don't freeze the Telegram polling loop.
+function runAsync(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    const timer = opts.timeout ? setTimeout(() => { try { child.kill('SIGTERM'); } catch {} }, opts.timeout) : null;
+    child.on('close', (status) => { if (timer) clearTimeout(timer); resolve({ status: status ?? 1, stdout, stderr }); });
+    child.on('error', (err) => { if (timer) clearTimeout(timer); resolve({ status: 1, stdout, stderr: stderr + '\n' + err.message }); });
+  });
+}
+
+// Short-ID cache for URLs pasted directly in Telegram so inline callback_data stays under 64 bytes.
+const URL_CACHE_FILE = path.join(ROOT, 'data', 'telegram-url-cache.json');
+function loadUrlCache() {
+  try { return JSON.parse(fs.readFileSync(URL_CACHE_FILE, 'utf8')); } catch { return {}; }
+}
+function stashUrl(url, note = '') {
+  const cache = loadUrlCache();
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+  cache[id] = { url, note, at: new Date().toISOString() };
+  // prune older than 14 days
+  const cutoff = Date.now() - 14 * 864e5;
+  for (const [k, v] of Object.entries(cache)) {
+    if (Date.parse(v?.at || '') < cutoff) delete cache[k];
+  }
+  fs.mkdirSync(path.dirname(URL_CACHE_FILE), { recursive: true });
+  fs.writeFileSync(URL_CACHE_FILE, JSON.stringify(cache, null, 2));
+  return id;
+}
+function getStashedUrl(id) {
+  return loadUrlCache()[id] || null;
+}
+
+async function sendEvalCard(reportNum, chatId, { reused = false, packed = false } = {}) {
+  const r = parseReport(reportFile(reportNum));
+  const lines = [
+    `${reused ? '♻️ <b>Ya evaluada' : '🎯 <b>Evaluación lista'}: #${reportNum} ${r.swissRelocation ? '🇨🇭 ' : ''}${esc(r.company)}</b> — ${esc(r.role)}`,
+    `<b>${isNaN(r.score) ? '?' : r.score.toFixed(1)}/5</b> · ${esc(r.decision)} · ${esc(r.archetype)}`,
+    r.url ? `<a href="${esc(r.url)}">Ver oferta</a>` : '',
+    r.strengths.length ? '\n✅ ' + r.strengths.map(esc).join(' · ') : '',
+    r.gaps.length ? '\n⚠️ ' + r.gaps.map(esc).join('\n⚠️ ') : '',
+    `\n${recommendation(r)}`,
+    packed ? '📧 <i>CV adaptado + carta enviados también a tu email ([HH-APPLY]) y aquí arriba en el chat.</i>' : '',
+    `<i>reports/${esc(r.file)}</i>`,
+  ].filter(Boolean);
+  const rows = packed
+    ? [
+        [
+          { text: '✅ Ya he aplicado (seguimiento)', callback_data: `mark_applied:${reportNum}` },
+          { text: '❌ Descartar', callback_data: `discard:${reportNum}` },
+        ],
+      ]
+    : [
+        [{ text: '📦 Generar CV + carta (chat + email)', callback_data: `fullpack:${reportNum}` }],
+        [
+          { text: '🚀 Solo en chat', callback_data: `submit:${reportNum}` },
+          { text: '✅ Ya he aplicado', callback_data: `mark_applied:${reportNum}` },
+          { text: '❌ Descartar', callback_data: `discard:${reportNum}` },
+        ],
+      ];
+  return tgSend(cfg.token, chatId, lines.join('\n').slice(0, 4000), {
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+function runEvalUrlJob(url, note, wantPack, chatId) {
+  const modeLabel = wantPack
+    ? '⏳ <b>Evaluando oferta y preparando CV + carta (chat + email)...</b>\n<i>Tarda unos 5–8 min en DietPi; te aviso aquí y te mando el email [HH-APPLY] en cuanto termine.</i>'
+    : '⏳ <b>Evaluando oferta con agy...</b>\n<i>Tarda unos 2–4 min en DietPi; puedes seguir usando el bot mientras tanto.</i>';
+  tgSend(cfg.token, chatId, `${modeLabel}\n🔗 ${esc(url)}`).catch(() => {});
+
+  const args = ['eval-url.mjs', '--url', url];
+  if (note) args.push('--note', note);
+  if (wantPack) args.push('--pack');
+
+  // Fire-and-forget so polling continues smoothly
+  runAsync('node', args, { cwd: HERE, timeout: Number(process.env.AGY_TIMEOUT_SECONDS || 3600) * 1000 })
+    .then(async (res) => {
+      const m = (res.stdout || '').match(/__EVAL_URL_RESULT__=(\{.*\})/);
+      let parsed = null;
+      if (m) { try { parsed = JSON.parse(m[1]); } catch {} }
+      if (!parsed || (!parsed.report && !parsed.ok)) {
+        const errMsg = parsed?.error || (res.stderr || res.stdout || '').trim().slice(-350) || `exit ${res.status}`;
+        await tgSend(cfg.token, chatId, `⚠️ Error al procesar la URL:\n<code>${esc(errMsg)}</code>`);
+        return;
+      }
+      await sendEvalCard(parsed.report, chatId, { reused: !!parsed.reused, packed: !!parsed.packed });
+      if (wantPack && parsed.error) {
+        await tgSend(cfg.token, chatId, `⚠️ La evaluación #${parsed.report} está lista, pero falló el paquete CV/carta:\n<code>${esc(parsed.error)}</code>`);
+      }
+    })
+    .catch((e) => log('runEvalUrlJob error', e.message));
+}
+
+function runReportFullPack(report, chatId) {
+  let meta = { company: `Informe #${report}` };
+  try { meta = parseReport(reportFile(report)); } catch {}
+  let prepared = false;
+  try {
+    const a = JSON.parse(fs.readFileSync(path.join(appDir(report), 'answers.json'), 'utf8'));
+    const coverOk = fs.existsSync(path.join(appDir(report), 'cover.txt'));
+    prepared = !!(a.cv_pdf && fs.existsSync(path.join(ROOT, a.cv_pdf)) && coverOk);
+  } catch {}
+
+  tgSend(cfg.token, chatId, `⏳ <b>Preparando CV + carta para #${report} (${esc(meta.company)}) — chat + email...</b>${prepared ? '\n<i>Reutilizando preparación existente...</i>' : '\n<i>Tarda unos 3–5 min en DietPi...</i>'}`).catch(() => {});
+
+  const prepArgs = ['prepare.mjs', '--report', String(report)];
+  if (prepared) prepArgs.push('--resend');
+
+  runAsync('node', prepArgs, { cwd: HERE, timeout: 3600000 })
+    .then(async (prep) => {
+      if (prep.status !== 0) {
+        return tgSend(cfg.token, chatId, `⚠️ Error al preparar #${report}: <code>${esc((prep.stderr || prep.stdout || '').slice(-300))}</code>`);
+      }
+      const mail = await runAsync('node', ['notify.mjs', '--pack', String(report)], { cwd: HERE, timeout: 300000 });
+      if (mail.status !== 0) {
+        return tgSend(cfg.token, chatId, `⚠️ Enviado al chat, pero falló el envío por email de #${report}: <code>${esc((mail.stderr || mail.stdout || '').slice(-250))}</code>`);
+      }
+      return tgSend(cfg.token, chatId, `📧 <b>Email [HH-APPLY] enviado</b> también a tu correo para <b>#${report} (${esc(meta.company)})</b> con el CV PDF, la carta (PDF + .txt) y <code>${report}_application.json</code>.`);
+    })
+    .catch((e) => log('runReportFullPack error', e.message));
 }
 
 function pendingLines() {
@@ -243,6 +368,37 @@ async function handle(msg) {
       : `No pude actualizar el tracker: ${esc(r.error.slice(0, 300))}`);
   }
 
+  // Plain-text URL sent directly in chat (no slash command required):
+  if (text && !text.startsWith('/')) {
+    const urlMatch = text.match(/https?:\/\/\S+/i);
+    if (urlMatch) {
+      const url = urlMatch[0].replace(/[),.>;]+$/, '');
+      const rest = text.replace(urlMatch[0], '').trim();
+      if (/^(?:pack|aplica|aplicar|apply|prepara|preparar|cv|carta)\b/i.test(rest)) {
+        const note = rest.replace(/^(?:pack|aplica|aplicar|apply|prepara|preparar|cv|carta)\b[:\s-]*/i, '').trim();
+        return runEvalUrlJob(url, note, true, chatId);
+      }
+      if (/^(?:evalua|evalúa|evaluar|evaluate|eval)\b/i.test(rest)) {
+        const note = rest.replace(/^(?:evalua|evalúa|evaluar|evaluate|eval)\b[:\s-]*/i, '').trim();
+        return runEvalUrlJob(url, note, false, chatId);
+      }
+      const id = stashUrl(url, rest);
+      return tgSend(cfg.token, chatId, [
+        '🔗 <b>Oferta recibida</b>',
+        esc(url),
+        rest ? `<i>Nota: ${esc(rest)}</i>` : '',
+        '\n¿Qué quieres hacer con ella?',
+      ].filter(Boolean).join('\n'), {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '📦 Evaluar + CV y carta (chat + email)', callback_data: `url_pack:${id}` }],
+            [{ text: '🔍 Solo evaluar oferta', callback_data: `url_eval:${id}` }],
+          ],
+        },
+      });
+    }
+  }
+
   switch (cmd) {
     case '/estado': {
       const pend = pendingLines().length;
@@ -310,6 +466,31 @@ async function handle(msg) {
       const n = text.split(/\s+/)[1];
       if (!/^\d+$/.test(n || '')) return tgSend(cfg.token, chatId, 'Uso: <code>/enviar &lt;nº informe&gt;</code>\nEjemplo: <code>/enviar 104</code>');
       return handleSubmit(n, chatId);
+    }
+    case '/evaluar':
+    case '/eval': {
+      const rest = text.replace(/^\/\S+\s*/, '').trim();
+      const urlMatch = rest.match(/https?:\/\/\S+/i);
+      if (!urlMatch) {
+        return tgSend(cfg.token, chatId, 'Uso: <code>/evaluar &lt;url&gt; [notas]</code>\n(O pega directamente el enlace en el chat)');
+      }
+      const url = urlMatch[0].replace(/[),.>;]+$/, '');
+      const note = rest.replace(urlMatch[0], '').trim();
+      return runEvalUrlJob(url, note, false, chatId);
+    }
+    case '/pack':
+    case '/aplicar': {
+      const rest = text.replace(/^\/\S+\s*/, '').trim();
+      if (/^\d+$/.test(rest)) {
+        return runReportFullPack(rest, chatId);
+      }
+      const urlMatch = rest.match(/https?:\/\/\S+/i);
+      if (!urlMatch) {
+        return tgSend(cfg.token, chatId, 'Uso:\n• <code>/pack &lt;url&gt; [notas]</code> — evalúa la oferta y te envía CV + carta al chat y por email\n• <code>/pack &lt;nº informe&gt;</code> — genera y envía CV + carta al chat y por email para un informe existente');
+      }
+      const url = urlMatch[0].replace(/[),.>;]+$/, '');
+      const note = rest.replace(urlMatch[0], '').trim();
+      return runEvalUrlJob(url, note, true, chatId);
     }
     case '/preparar': {
       const parts = text.split(/\s+/);
@@ -387,11 +568,13 @@ async function handle(msg) {
     default:
       return tgSend(cfg.token, chatId, [
         '<b>HeadHunter Assistant</b>',
+        '/evaluar &lt;url&gt; [notas] — evaluar una oferta que pases por enlace',
+        '/pack &lt;url o N&gt; [notas] — evaluar (si es URL) + generar CV y carta en chat y por email',
         '/estado — último ciclo y cola',
         '/top — mejores ofertas (7 días)',
         '/cola — próximas ofertas por evaluar',
         '/pendientes [nota] — ofertas ≥ 4.3 (o la nota que digas) sin decidir, con botones',
-        '/preparar N — preparar CV, carta y formulario del informe N',
+        '/preparar N — preparar CV, carta y formulario del informe N (solo chat)',
         '/enviar N — intentar envío automático (experimental)',
         '/carta N &lt;cambios&gt; — pedir a agy que modifique la carta',
         '/cv N &lt;cambios&gt; — pedir a agy que modifique el CV',
@@ -399,7 +582,7 @@ async function handle(msg) {
         '/seguimiento — ver estado y recordatorios a los 7 y 14 días',
         '/contactado N [nota] — registrar seguimiento en LinkedIn/email',
         '',
-        '💡 También puedes responder directamente a cualquier mensaje de carta o archivo de CV con los cambios que quieras.',
+        '💡 También puedes pegar directamente cualquier URL de oferta en el chat y elegir con un botón si solo evaluarla o generar CV + carta (chat + email).',
         `Las ofertas con nota ≥ ${process.env.ALERT_THRESHOLD || '4.0'} te llegan aquí; pulsa 🚀 Aplicar y te mando CV, carta y respuestas para copiar y pegar.`,
       ].join('\n'));
   }
@@ -624,8 +807,17 @@ async function handleCallback(cb) {
   const chatId = String(cb.message?.chat?.id || '');
   await tgCall(cfg.token, 'answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
   if (!cfg.chatId || chatId !== cfg.chatId) { log('ignored callback from foreign chat', chatId); return; }
-  const [action, report] = String(cb.data || '').split(':');
+  const [action, target] = String(cb.data || '').split(':');
+  if (action === 'url_eval' || action === 'url_pack') {
+    const entry = getStashedUrl(target);
+    if (!entry?.url) return tgSend(cfg.token, chatId, '⚠️ Este enlace ya expiró. Vuelve a pegarlo en el chat.');
+    return runEvalUrlJob(entry.url, entry.note || '', action === 'url_pack', chatId);
+  }
+  const report = target;
   if (!/^\d+$/.test(report || '')) return;
+  if (action === 'fullpack') {
+    return runReportFullPack(report, chatId);
+  }
   if (action === 'submit') {
     return handleApply(report, chatId); // "🚀 Aplicar": copy-paste pack (CV + carta + respuestas)
   }

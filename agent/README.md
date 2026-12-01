@@ -45,11 +45,14 @@ Servicio `headhunter-bot@`. Solo obedece al chat emparejado con `/start`.
 
 | Comando | Qué hace |
 |---|---|
+| *Pegar una URL en el chat* | pregunta con dos botones si solo evaluarla o evaluarla + generar CV y carta (chat + email) |
+| `/evaluar <url> [notas]` | evalúa al vuelo cualquier URL de oferta con `agy` y te devuelve la ficha con botones |
+| `/pack <url o N> [notas]` | evalúa (si es URL) y genera CV + carta enviándolos **al chat de Telegram y por email (`[HH-APPLY]`)** |
 | `/estado` | último ciclo y cola |
 | `/top` | mejores ofertas (7 días) |
 | `/cola` | próximas ofertas por evaluar |
-| `/pendientes [nota]` | ofertas ≥ 4.3 (o la nota indicada) sin decidir, con botones 🚀/❌; sin duplicados de re-evaluaciones |
-| `/preparar N` | preparar CV, carta y formulario del informe N |
+| `/pendientes [nota]` | ofertas ≥ 4.3 (o la nota indicada) sin decidir, con botones 🚀/✅/❌; sin duplicados de re-evaluaciones |
+| `/preparar N` | preparar CV, carta y formulario del informe N (solo chat) |
 | `/enviar N` | intentar envío automático (experimental) |
 | `/carta N <cambios>` / `/cv N <cambios>` | pedir a agy que modifique la carta o el CV |
 | `/enviada N` | marcar como Applied |
