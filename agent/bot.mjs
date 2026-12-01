@@ -620,11 +620,12 @@ Rules:
 3. Write ONLY the text of the new cover letter to output/applications/${String(report).padStart(3, '0')}/cover.txt using your write tool.
 End with: cover_ready=true`;
 
-  const agyArgs = ['-p', prompt];
-  if (process.env.AGY_MODEL) agyArgs.push('--model', process.env.AGY_MODEL);
-  const r = spawnSync(process.env.AGY_BIN || 'agy', agyArgs, {
-    cwd: ROOT, encoding: 'utf8', timeout: 300000,
-  });
+  const baseArgs = ['-p', prompt];
+  const agyArgs = process.env.AGY_MODEL ? [...baseArgs, '--model', process.env.AGY_MODEL] : baseArgs;
+  let r = spawnSync(process.env.AGY_BIN || 'agy', agyArgs, { cwd: ROOT, encoding: 'utf8', timeout: 300000 });
+  if (r.status !== 0 && process.env.AGY_MODEL && /invalid model selection/i.test((r.stdout || '') + (r.stderr || ''))) {
+    r = spawnSync(process.env.AGY_BIN || 'agy', baseArgs, { cwd: ROOT, encoding: 'utf8', timeout: 300000 });
+  }
 
   if (r.status !== 0 || !fs.existsSync(coverFile)) {
     return tgSend(cfg.token, chatId, `⚠️ Error al reescribir con agy: ${esc((r.stderr || r.stdout || '').slice(0, 300))}`);
@@ -705,11 +706,13 @@ Rules:
 6. Update ${path.relative(ROOT, answersFile)}: set "cv_pdf" to the path of the new PDF relative to career-ops root.
 End with: cv_ready=true`;
 
-  const agyArgs = ['-p', prompt];
-  if (process.env.AGY_MODEL) agyArgs.push('--model', process.env.AGY_MODEL);
-  const r = spawnSync(process.env.AGY_BIN || 'agy', agyArgs, {
-    cwd: ROOT, encoding: 'utf8', timeout: Number(process.env.AGY_TIMEOUT_SECONDS || 3600) * 1000,
-  });
+  const baseArgs = ['-p', prompt];
+  const agyArgs = process.env.AGY_MODEL ? [...baseArgs, '--model', process.env.AGY_MODEL] : baseArgs;
+  const cvTimeout = Number(process.env.AGY_TIMEOUT_SECONDS || 3600) * 1000;
+  let r = spawnSync(process.env.AGY_BIN || 'agy', agyArgs, { cwd: ROOT, encoding: 'utf8', timeout: cvTimeout });
+  if (r.status !== 0 && process.env.AGY_MODEL && /invalid model selection/i.test((r.stdout || '') + (r.stderr || ''))) {
+    r = spawnSync(process.env.AGY_BIN || 'agy', baseArgs, { cwd: ROOT, encoding: 'utf8', timeout: cvTimeout });
+  }
 
   // Re-read answers.json to find the updated cv_pdf
   let newPdfRel = '';

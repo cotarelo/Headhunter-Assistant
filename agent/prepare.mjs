@@ -56,11 +56,16 @@ ${cvTask()}
    - Anything not supported by cv.md/profile/_profile.md: leave value "" and needs_review=true with a note. Never invent facts.
 Use your native file-writing tool for files (no shell redirection). Do not edit cv.md, config/, modes/ or portals.yml.
 End with one line: answers_ready=<true|false>.`;
-  const agyArgs = ['-p', prompt, '--output-format', 'stream-json'];
-  if (process.env.AGY_MODEL) agyArgs.push('--model', process.env.AGY_MODEL);
-  const r = spawnSync(process.env.AGY_BIN || 'agy', agyArgs, {
+  const baseArgs = ['-p', prompt, '--output-format', 'stream-json'];
+  const agyArgs = process.env.AGY_MODEL ? [...baseArgs, '--model', process.env.AGY_MODEL] : baseArgs;
+  const runOpts = {
     cwd: ROOT, encoding: 'utf8', timeout: Number(process.env.AGY_TIMEOUT_SECONDS || 3600) * 1000, maxBuffer: 64 * 1024 * 1024,
-  });
+  };
+  let r = spawnSync(process.env.AGY_BIN || 'agy', agyArgs, runOpts);
+  if (r.status !== 0 && process.env.AGY_MODEL && /invalid model selection/i.test((r.stdout || '') + (r.stderr || ''))) {
+    log(`   AGY_MODEL="${process.env.AGY_MODEL}" retired/invalid — retrying with default agy model`);
+    r = spawnSync(process.env.AGY_BIN || 'agy', baseArgs, runOpts);
+  }
   fs.writeFileSync(path.join(ROOT, outRel, 'agy.log'), (r.stdout || '') + '\n' + (r.stderr || ''));
   if (r.status !== 0) throw new Error(`agy exit ${r.status}`);
 }

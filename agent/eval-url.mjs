@@ -263,19 +263,24 @@ CRITICAL RULES:
 - End with one line: evaluated_report=<NNN>.`;
 
     const agyBin = process.env.AGY_BIN || 'agy';
-    const agyArgs = ['-p', prompt, '--output-format', 'stream-json'];
-    if (process.env.AGY_MODEL) agyArgs.push('--model', process.env.AGY_MODEL);
+    const baseArgs = ['-p', prompt, '--output-format', 'stream-json'];
+    const agyArgs = process.env.AGY_MODEL ? [...baseArgs, '--model', process.env.AGY_MODEL] : baseArgs;
+    const runOpts = {
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: Number(process.env.AGY_TIMEOUT_SECONDS || 3600) * 1000,
+      maxBuffer: 64 * 1024 * 1024,
+    };
 
     const snap = snapshotProtected();
     let r;
     try {
       log('running agy evaluation...');
-      r = runWithLock(agyBin, agyArgs, {
-        cwd: ROOT,
-        encoding: 'utf8',
-        timeout: Number(process.env.AGY_TIMEOUT_SECONDS || 3600) * 1000,
-        maxBuffer: 64 * 1024 * 1024,
-      });
+      r = runWithLock(agyBin, agyArgs, runOpts);
+      if (r.status !== 0 && process.env.AGY_MODEL && /invalid model selection/i.test((r.stdout || '') + (r.stderr || ''))) {
+        log(`AGY_MODEL="${process.env.AGY_MODEL}" invalid — retrying with default agy model`);
+        r = runWithLock(agyBin, baseArgs, runOpts);
+      }
       fs.writeFileSync(path.join(LOG_DIR, `telegram-eval-${Date.now()}.log`), (r.stdout || '') + '\n' + (r.stderr || ''));
     } finally {
       snap.restoreAndClean();

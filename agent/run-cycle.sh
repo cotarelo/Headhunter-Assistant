@@ -85,7 +85,8 @@ Tooling rules (permissions are pre-approved only for these; anything else is aut
 When done, merge tracker additions (node merge-tracker.mjs) and end with one line: evaluated=<n> pass=<n> fail=<n>.
 EOF
 )
-  AGY_ARGS=(-p "$PROMPT" --output-format stream-json)
+  BASE_AGY_ARGS=(-p "$PROMPT" --output-format stream-json)
+  AGY_ARGS=("${BASE_AGY_ARGS[@]}")
   [ -n "${AGY_MODEL:-}" ] && AGY_ARGS+=(--model "$AGY_MODEL")
   log "agy evaluation start"
   # --- integrity guard: agy file-permission rules can't be path-scoped, so snapshot protected files ---
@@ -98,6 +99,14 @@ EOF
     timeout --kill-after=60 "$AGY_TIMEOUT" "$AGY_BIN" "${AGY_ARGS[@]}" >>"$LOG" 2>&1; RC=$?
   else
     "$AGY_BIN" "${AGY_ARGS[@]}" --print-timeout "${AGY_TIMEOUT}s" >>"$LOG" 2>&1; RC=$?
+  fi
+  if [ "$RC" -ne 0 ] && [ -n "${AGY_MODEL:-}" ] && tail -n 20 "$LOG" | grep -qi "invalid model selection"; then
+    log "AGY_MODEL=$AGY_MODEL retired/invalid — retrying with default agy model"
+    if command -v timeout >/dev/null 2>&1; then
+      timeout --kill-after=60 "$AGY_TIMEOUT" "$AGY_BIN" "${BASE_AGY_ARGS[@]}" >>"$LOG" 2>&1; RC=$?
+    else
+      "$AGY_BIN" "${BASE_AGY_ARGS[@]}" --print-timeout "${AGY_TIMEOUT}s" >>"$LOG" 2>&1; RC=$?
+    fi
   fi
   log "agy evaluation exit=$RC"
   DENIED=$(grep -o '"denied_actions": \[[^]]*\]' "$LOG" | tail -1)
